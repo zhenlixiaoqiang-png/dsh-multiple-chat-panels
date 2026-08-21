@@ -1,0 +1,438 @@
+/**
+ * Tiny module-level pane store for Mission Control.
+ *
+ * This is intentionally framework-free: the client plugin owns the pane set
+ * and the page component subscribes through `useSyncExternalStore`. Pane ids,
+ * per-pane sizes, row assignments, and composer heights are persisted to
+ * localStorage so a reload restores the same view. Rows are dynamic: a new
+ * row is created whenever the current row would overflow the available width.
+ */
+
+const STORAGE_KEY = 'dsh.multiple-tui-simulator.v5'
+const LEGACY_KEYS = [
+  'dsh.multiple-tui-simulator.v4',
+  'dsh.multiple-tui-simulator.v3',
+  'dsh.multiple-tui-simulator.v2',
+  'dsh.multiple-tui-simulator.v1',
+] as const
+
+export const MIN_PANE_WIDTH = 360
+export const MIN_PANE_HEIGHT = 280
+export const FALLBACK_PANE_SIZE: PaneSize = { width: 720, height: 520 }
+export const PANE_GAP = 14
+
+export const MIN_COMPOSER_HEIGHT = 48
+export const MAX_COMPOSER_HEIGHT = 280
+
+export type PaneRow = number
+
+export interface PaneSize {
+  readonly width: number
+  /** Absent = responsive (rowDefaultSize computes it); set by vertical resizes. */
+  readonly height?: number
+  /** Vertical offset inside its row, created by top-edge resizes. */
+  readonly top?: number
+}
+
+interface PaneState {
+  panes: readonly string[]
+  sizes: Readonly<Record<string, PaneSize>>
+  rows: Readonly<Record<string, PaneRow>>
+  composerHeights: Readonly<Record<string, number>>
+  composerCollapsed: Readonly<Record<string, boolean>>
+  /** Spread lock is persisted so a reload keeps the explicit one-row layout. */
+  spreadLocked?: boolean
+}
+
+const listeners = new Set<() => void>()
+let state: PaneState = loadInitial()
+let revision = 0
+/** Set by spreadEvenly; suppresses reflowRows so a spread row stays one row (scrolls instead of wrapping). */
+let spreadLocked = false
+
+function readRaw(key: string): unknown {
+  try {
+    const raw = localStorage.getItem(key)
+    return raw === null ? null : JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
+
+function normalizeSizes(value: unknown): Record<string, PaneSize> {
+  const sizes: Record<string, PaneSize> = {}
+  if (typeof value !== 'object' || value === null) return sizes
+  for (const [id, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof entry !== 'object' || entry === null) continue
+    const candidate = entry as { width?: unknown; height?: unknown; top?: unknown }
+    if (typeof candidate.width !== 'number' || !Number.isFinite(candidate.width)) continue
+    const height = typeof candidate.height === 'number' && Number.isFinite(candidate.height)
+      ? Math.max(MIN_PANE_HEIGHT, Math.round(candidate.height))
+      : undefined
+    const top = typeof candidate.top === 'number' && Number.isFinite(candidate.top)
+      ? Math.max(0, Math.round(candidate.top))
+      : 0
+    sizes[id] = {
+      width: Math.max(MIN_PANE_WIDTH, Math.round(candidate.width)),
+      ...(height === undefined ? {} : { height }),
+      ...(top === 0 ? {} : { top }),
+    }
+  }
+  return sizes
+}
+
+function normalizeRows(value: unknown): Record<string, PaneRow> {
+  const rows: Record<string, PaneRow> = {}
+  if (typeof value !== 'object' || value === null) return rows
+  for (const [id, row] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof row === 'number' && Number.isFinite(row) && row >= 0) rows[id] = Math.floor(row)
+  }
+  return rows
+}
+
+function normalizeComposerHeights(value: unknown): Record<string, number> {
+  const heights: Record<string, number> = {}
+  if (typeof value !== 'object' || value === null) return heights
+  for (const [id, height] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof height !== 'number' || !Number.isFinite(height)) continue
+    heights[id] = Math.min(MAX_COMPOSER_HEIGHT, Math.max(MIN_COMPOSER_HEIGHT, Math.round(height)))
+  }
+  return heights
+}
+
+function normalizeComposerCollapsed(value: unknown): Record<string, boolean> {
+  const collapsed: Record<string, boolean> = {}
+  if (typeof value !== 'object' || value === null) return collapsed
+  for (const [id, flag] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof flag === 'boolean') collapsed[id] = flag
+  }
+  return collapsed
+}
+
+function normalizePanes(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) return []
+  return value.filter((item): item is string => typeof item === 'string')
+}
+
+function parseState(raw: unknown): PaneState | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const record = raw as { panes?: unknown; sizes?: unknown; rows?: unknown; composerHeights?: unknown; composerCollapsed?: unknown; spreadLocked?: unknown }
+  if (!Array.isArray(record.panes)) return null
+  return {
+    panes: normalizePanes(record.panes),
+    sizes: normalizeSizes(record.sizes),
+    rows: normalizeRows(record.rows),
+    composerHeights: normalizeComposerHeights(record.composerHeights),
+    composerCollapsed: normalizeComposerCollapsed(record.composerCollapsed),
+    ...(record.spreadLocked === true ? { spreadLocked: true } : {}),
+  }
+}
+
+function loadInitial(): PaneState {
+  const current = parseState(readRaw(STORAGE_KEY))
+  if (current !== null) return current
+
+  // Older layouts used fixed/default sizes; the row-based layout starts from
+  // the pane list only.
+  for (const key of LEGACY_KEYS) {
+    const raw = readRaw(key)
+    if (Array.isArray(raw)) {
+      const panes = normalizePanes(raw)
+      if (panes.length > 0) return { panes, sizes: {}, rows: {}, composerHeights: {}, composerCollapsed: {} }
+    }
+    const parsed = parseState(raw)
+    if (parsed !== null && parsed.panes.length > 0) {
+      return { panes: parsed.panes, sizes: {}, rows: {}, composerHeights: {}, composerCollapsed: {}, ...(parsed.spreadLocked === true ? { spreadLocked: true } : {}) }
+    }
+  }
+  return { panes: [], sizes: {}, rows: {}, composerHeights: {}, composerCollapsed: {} }
+}
+
+function persist(): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
+  } catch {
+    // Persistence is best-effort (private mode / quota); the in-memory view still works.
+  }
+}
+
+/** The persisted spread flag; true while the explicit one-row layout is active. */
+export function getSpreadLocked(): boolean {
+  return state.spreadLocked === true
+}
+
+function emit(): void {
+  for (const listener of [...listeners]) listener()
+}
+
+/** Read the current pane session id list (stable reference until mutation). */
+export function getPanes(): readonly string[] {
+  return state.panes
+}
+
+/** Monotonic mutation counter; row/height changes bump it even when the pane list is unchanged. */
+export function getPaneRevision(): number {
+  return revision
+}
+
+/** Read the persisted size of one pane. */
+export function getPaneSize(sessionId: string): PaneSize | undefined {
+  return state.sizes[sessionId]
+}
+
+/** Read the persisted row assignment of one pane; absent means the primary row. */
+export function getPaneRow(sessionId: string): PaneRow {
+  return state.rows[sessionId] ?? 0
+}
+
+/** Read the persisted composer height of one pane. */
+export function getComposerHeight(sessionId: string): number {
+  return state.composerHeights[sessionId] ?? MIN_COMPOSER_HEIGHT
+}
+
+/** Read the persisted collapsed flag of one pane's composer (absent = expanded). */
+export function getComposerCollapsed(sessionId: string): boolean {
+  return state.composerCollapsed[sessionId] ?? false
+}
+
+/** Toggle one pane's composer collapsed state (persisted per session). */
+export function setComposerCollapsed(sessionId: string, collapsed: boolean): void {
+  if (!state.panes.includes(sessionId)) return
+  if ((state.composerCollapsed[sessionId] ?? false) === collapsed) return
+  // No revision bump on purpose: the collapsed flag only affects per-pane
+  // composer rendering, not the grid layout — MissionControlPage re-runs
+  // reflowRows on revision changes, so bumping it would be a wasted reflow.
+  state = { ...state, composerCollapsed: { ...state.composerCollapsed, [sessionId]: collapsed } }
+  persist()
+  emit()
+}
+
+/** Subscribe to pane list, size, row, or composer-height changes. @returns disposer. */
+export function subscribePanes(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
+/** Replace the whole pane list, pruning sizes, rows, and heights of removed panes. */
+export function setPanes(next: readonly string[]): void {
+  const sizes: Record<string, PaneSize> = {}
+  const rows: Record<string, PaneRow> = {}
+  const composerHeights: Record<string, number> = {}
+  const composerCollapsed: Record<string, boolean> = {}
+  for (const id of next) {
+    const size = state.sizes[id]
+    if (size !== undefined) sizes[id] = size
+    rows[id] = state.rows[id] ?? 0
+    composerHeights[id] = state.composerHeights[id] ?? MIN_COMPOSER_HEIGHT
+    // Only persist the non-default (true) flag; absence means expanded,
+    // mirroring how sizes keep only explicitly-set entries.
+    if (state.composerCollapsed[id] === true) composerCollapsed[id] = true
+  }
+  state = { panes: next, sizes, rows, composerHeights, composerCollapsed, ...(state.spreadLocked === true ? { spreadLocked: false } : {}) }
+  spreadLocked = false // pane set changed (add/remove/merge): release spread lock
+  revision += 1
+  persist()
+  emit()
+}
+
+/** Persisted spread-lock flag (set by spreadEvenly; cleared by manual changes). */
+function readSpreadLocked(): boolean {
+  return state.spreadLocked === true
+}
+
+/**
+ * Record a pane's user-resized dimensions, clamped to the pane minimums.
+ * @param size - the measured size. With `preserveHeight`, a horizontal-only
+ *   resize (e/w axis) keeps the previous persisted height — including "absent"
+ *   — so a responsive (row-default) height is not accidentally frozen as a
+ *   fixed pixel value that would later break a multi-row reflow.
+ */
+export function setPaneSize(sessionId: string, size: PaneSize, preserveHeight = false): void {
+  if (!state.panes.includes(sessionId)) return
+  const top = Math.max(0, Math.round(size.top ?? 0))
+  const prevHeight = state.sizes[sessionId]?.height
+  const clamped: PaneSize = {
+    width: Math.max(MIN_PANE_WIDTH, Math.round(size.width)),
+    ...(preserveHeight && prevHeight === undefined
+      ? {}
+      : { height: Math.max(MIN_PANE_HEIGHT, Math.round(size.height ?? prevHeight ?? FALLBACK_PANE_SIZE.height)) }),
+    ...(top === 0 ? {} : { top }),
+  }
+  state = { ...state, sizes: { ...state.sizes, [sessionId]: clamped } }
+  spreadLocked = false // manual resize: user takes layout control back
+  revision += 1
+  persist()
+  emit()
+}
+
+/** Record one pane's user-adjusted composer height. */
+export function setComposerHeight(sessionId: string, height: number): void {
+  if (!state.panes.includes(sessionId)) return
+  const clamped = Math.min(MAX_COMPOSER_HEIGHT, Math.max(MIN_COMPOSER_HEIGHT, Math.round(height)))
+  if (state.composerHeights[sessionId] === clamped) return
+  state = { ...state, composerHeights: { ...state.composerHeights, [sessionId]: clamped } }
+  revision += 1
+  persist()
+  emit()
+}
+
+/** Move one pane to a specific row. */
+export function setPaneRow(sessionId: string, row: PaneRow): void {
+  if (!state.panes.includes(sessionId)) return
+  if (state.rows[sessionId] === row) return
+  state = { ...state, rows: { ...state.rows, [sessionId]: row } }
+  spreadLocked = false // manual move: user takes layout control back
+  revision += 1
+  persist()
+  emit()
+}
+
+/** Append one session id when absent; new panes join the primary row. */
+export function addPane(sessionId: string): void {
+  if (state.panes.includes(sessionId)) return
+  setPanes([...state.panes, sessionId])
+}
+
+/** Remove one session id. */
+export function removePane(sessionId: string): void {
+  if (!state.panes.includes(sessionId)) return
+  setPanes(state.panes.filter(id => id !== sessionId))
+}
+
+/** Merge a set of session ids into the pane list, preserving existing order. */
+export function mergePanes(sessionIds: readonly string[]): void {
+  const merged = [...state.panes]
+  for (const id of sessionIds) {
+    if (!merged.includes(id)) merged.push(id)
+  }
+  setPanes(merged)
+}
+
+/** Width used by the fit computation: persisted width, or the row's even share. */
+function paneFitWidth(sessionId: string, count: number, viewportWidth: number): number {
+  const persisted = state.sizes[sessionId]
+  if (persisted !== undefined) return Math.min(persisted.width, Math.max(MIN_PANE_WIDTH, viewportWidth))
+  return Math.max(MIN_PANE_WIDTH, Math.floor((viewportWidth - PANE_GAP * (count - 1)) / count))
+}
+
+/**
+ * Recursively move the rightmost pane of any overflowing row to the next row
+ * until every row fits the available width. Rows are renumbered contiguously.
+ * @param viewportWidth - available grid width in px.
+ */
+export function reflowRows(viewportWidth: number): void {
+  if (!Number.isFinite(viewportWidth) || viewportWidth <= 0 || state.panes.length === 0) return
+  // After an explicit "横排" (spread) the user asked for one row; reflow
+  // would immediately split overflow back into multiple rows, silently
+  // undoing the spread. Skip while the spread lock is held (the row then
+  // scrolls horizontally instead of wrapping). Any manual layout change
+  // (drag, add, remove, resize) clears the lock.
+  if (spreadLocked) return
+
+  const rows = new Map<number, string[]>()
+  for (const id of state.panes) {
+    const row = state.rows[id] ?? 0
+    const list = rows.get(row) ?? []
+    list.push(id)
+    rows.set(row, list)
+  }
+
+  let changed = false
+  for (let guard = 0; guard < state.panes.length; guard += 1) {
+    const rowNumbers = [...rows.keys()].sort((left, right) => left - right)
+    let moved = false
+    for (const row of rowNumbers) {
+      const ids = rows.get(row)
+      if (ids === undefined || ids.length <= 1) continue
+      const total = ids.reduce((sum, id) => sum + paneFitWidth(id, ids.length, viewportWidth), 0)
+        + PANE_GAP * (ids.length - 1)
+      if (total <= viewportWidth) continue
+      const lastId = ids[ids.length - 1]
+      if (lastId === undefined) continue
+      ids.splice(ids.length - 1, 1)
+      const nextRow = rows.get(row + 1) ?? []
+      nextRow.unshift(lastId)
+      rows.set(row + 1, nextRow)
+      changed = true
+      moved = true
+      break
+    }
+    if (!moved) break
+  }
+
+  if (!changed) return
+
+  const nextRows: Record<string, PaneRow> = {}
+  const orderedRows = [...rows.keys()].sort((left, right) => left - right)
+  orderedRows.forEach((row, index) => {
+    for (const id of rows.get(row) ?? []) nextRows[id] = index
+  })
+  state = { ...state, rows: nextRows }
+  revision += 1
+  persist()
+  emit()
+}
+
+/**
+ * Insert or move one pane into a row at a specific horizontal position.
+ * `beforeId` names the pane that should end up after the moved pane; omitted
+ * means append to the row.
+ * @param sessionId - pane to place (created if absent).
+ * @param row - target row.
+ * @param beforeId - existing pane that should follow the placed pane.
+ */
+export function placePane(sessionId: string, row: PaneRow, beforeId?: string): void {
+  const next = state.panes.filter(id => id !== sessionId)
+  const beforeIndex = beforeId === undefined || beforeId === sessionId ? -1 : next.indexOf(beforeId)
+  if (beforeIndex === -1) {
+    next.push(sessionId)
+  } else {
+    next.splice(beforeIndex, 0, sessionId)
+  }
+  const composerHeights = state.composerHeights[sessionId] === undefined
+    ? state.composerHeights
+    : { ...state.composerHeights }
+  const composerCollapsed = state.composerCollapsed[sessionId] === undefined
+    ? state.composerCollapsed
+    : { ...state.composerCollapsed }
+  state = {
+    panes: next,
+    sizes: state.sizes,
+    rows: { ...state.rows, [sessionId]: row },
+    composerHeights,
+    composerCollapsed,
+  }
+  // A same-row reorder inside an active spread keeps the spread intact; any
+  // other drag (cross-row or a fresh pane) releases the spread lock so reflow
+  // can re-settle the layout.
+  if (!state.panes.includes(sessionId) || row !== (state.rows[sessionId] ?? 0)) {
+    spreadLocked = false
+  }
+  revision += 1
+  persist()
+  emit()
+}
+
+/**
+ * Arrange every pane on a single row, evenly split across the available
+ * width ("排排坐" horizontal layout). Persisted sizes are cleared so every
+ * pane falls back to the responsive row default size (width = even share of
+ * the row, height = row height). Writing a fixed pixel height here would
+ * leave a blank band below the panes (reads as an empty second row), break
+ * multi-row reflow after a later add, and stop following viewport resizes —
+ * so no height is persisted. This is the explicit horizontal-layout action
+ * behind the toolbar spread button.
+ * @param viewportWidth - available grid width in px.
+ */
+export function spreadEvenly(viewportWidth: number): void {
+  if (!Number.isFinite(viewportWidth) || viewportWidth <= 0 || state.panes.length === 0) return
+  const rows: Record<string, PaneRow> = {}
+  for (const id of state.panes) rows[id] = 0
+  state = { ...state, sizes: {}, rows, spreadLocked: true }
+  spreadLocked = true
+  revision += 1
+  persist()
+  emit()
+}
